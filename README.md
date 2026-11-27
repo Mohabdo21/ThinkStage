@@ -105,6 +105,40 @@ For an idle-source check, choose a static window and leave it untouched for
 two minutes. It should keep sharing until you close the window or press Ctrl+C.
 A timeout while the window is still open means this test did not pass.
 
+## First physical HDMI test: black only
+
+Use a spare monitor on the ThinkPad's built-in `HDMI-A-1` connector. This test
+runs the patched compositor without a capture stream. The laptop's `eDP-1`
+panel shows a magenta background so a desktop frame on HDMI is easy to spot.
+
+1. Unplug HDMI, save your work, and log out of your normal Wayland session.
+   Log in on a text console as your regular user. From the ThinkStage checkout,
+   set `patched` to the absolute path of your patched Hyprland binary and run:
+
+   ```sh
+   patched=/path/to/patched/Hyprland
+   env -u WAYLAND_DISPLAY -u DISPLAY -u HYPRLAND_INSTANCE_SIGNATURE \
+     -u HYPRLAND_THINKSTAGE_STDIN HYPRLAND_NO_SD_VARS=1 HYPRLAND_NO_SD_NOTIFY=1 \
+     HYPRLAND_THINKSTAGE_OUTPUT=HDMI-A-1 \
+     start-hyprland --path "$patched" -- --config "$PWD/examples/hdmi-black.lua"
+   ```
+
+2. Confirm the laptop panel is magenta. Plug in HDMI, then unplug and reconnect
+   it. On both connections, the external display should acquire a signal and
+   show black. No signal while the link comes up is fine; a display that never
+   acquires a signal does not verify the black-frame commit.
+3. With HDMI connected, press **Super+Shift+S** to suspend, then wake the laptop.
+   The laptop should return to magenta and HDMI should return to black. If the
+   external screen ever shows magenta or desktop content, record which transition
+   caused it and stop the test.
+4. Unplug HDMI before pressing **Super+Shift+Esc** to exit. Start your normal
+   session again.
+
+A monitor is enough for a smoke test. To check for a single stray frame, record
+the HDMI signal before each transition with a capture device that can record at
+the output's refresh rate. Verify that the recording reacquires the link;
+missing frames during reacquisition are inconclusive.
+
 ## Verify
 
 ```sh
