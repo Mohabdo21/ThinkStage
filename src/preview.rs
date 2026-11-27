@@ -34,20 +34,7 @@ fn verify_laptop_display(json: &[u8]) -> Result<()> {
 }
 
 pub fn pipeline(remote: &OwnedFd, node_id: u32, serial: Option<u64>) -> Result<gst::Pipeline> {
-    let properties = gst::Structure::builder("properties")
-        .field("node.dont-fallback", "true")
-        .field("node.dont-reconnect", "true")
-        .field("node.dont-move", "true")
-        .build();
-    let source = gst::ElementFactory::make("pipewiresrc")
-        .property("fd", remote.as_raw_fd())
-        .property("stream-properties", properties);
-    let source = match serial {
-        Some(serial) => source.property("target-object", serial.to_string()),
-        // Older portals return only an object ID. PipeWire's path property parses it as an int.
-        None => source.property("path", i32::try_from(node_id)?.to_string()),
-    }
-    .build()?;
+    let source = source(remote, node_id, serial)?;
     let converter = gst::ElementFactory::make("videoconvert").build()?;
     let sink = gst::ElementFactory::make("waylandsink").build()?;
     let pipeline = gst::Pipeline::default();
@@ -56,7 +43,34 @@ pub fn pipeline(remote: &OwnedFd, node_id: u32, serial: Option<u64>) -> Result<g
     Ok(pipeline)
 }
 
+pub fn source(remote: &OwnedFd, node_id: u32, serial: Option<u64>) -> Result<gst::Element> {
+    let properties = gst::Structure::builder("properties")
+        .field("node.dont-fallback", "true")
+        .field("node.dont-reconnect", "true")
+        .field("node.dont-move", "true")
+        .build();
+    let source = gst::ElementFactory::make("pipewiresrc")
+        .property("fd", remote.as_raw_fd())
+        .property("keepalive-time", 0i32)
+        .property("resend-last", false)
+        .property("stream-properties", properties);
+    Ok(match serial {
+        Some(serial) => source.property("target-object", serial.to_string()),
+        // Older portals return only an object ID. PipeWire's path property parses it as an int.
+        None => source.property("path", i32::try_from(node_id)?.to_string()),
+    }
+    .build()?)
+}
+
 pub async fn play(pipeline: &gst::Pipeline, stop: impl Future<Output = Result<()>>) -> Result<()> {
+    play_until(pipeline, stop, || {}).await
+}
+
+pub async fn play_until(
+    pipeline: &gst::Pipeline,
+    stop: impl Future<Output = Result<()>>,
+    on_stop: impl FnOnce(),
+) -> Result<()> {
     let bus = pipeline
         .bus()
         .ok_or("preview pipeline has no message bus")?;
@@ -77,6 +91,7 @@ pub async fn play(pipeline: &gst::Pipeline, stop: impl Future<Output = Result<()
             Err("preview message bus closed".into())
         } => result,
     };
+    on_stop();
     let cleanup = pipeline.set_state(gst::State::Null);
     outcome?;
     cleanup?;

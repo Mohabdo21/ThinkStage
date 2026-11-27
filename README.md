@@ -63,10 +63,15 @@ output unavailable to desktop rendering.
 can commit a buffer before normal render hooks run; the prototype instead uses
 the output transaction described in the [Linux DRM/KMS documentation](https://docs.kernel.org/gpu/drm-kms.html).
 
-Use a nested session for this prototype. The reserved output receives black
-when running Hyprland normally. Lifecycle tests explicitly approve a synthetic
-pattern and check blacking out, failed blanking, and fresh approval after
-reconnect. Headless tests cannot verify physical HDMI scanout, hotplug or resume.
+Use a nested session for this prototype. The reserved output stays black until
+ThinkStage sends frames from a portal-approved window through an inherited
+[Unix sequenced-packet socket](https://man7.org/linux/man-pages/man7/unix.7.html).
+The compositor opens no public presentation socket. Disconnect, portal closure,
+and pipeline stop revoke the share. If the capture backend stops supplying
+frames without closing the session, ThinkStage revokes the share after two
+seconds. On stop, ThinkStage waits for the compositor to confirm the black
+commit. Run the launcher again to make another selection. Headless tests cannot
+verify physical HDMI scanout, hotplug or resume.
 
 Apply the patch from the separate Hyprland checkout and build using
 [Hyprland's build instructions](https://wiki.hypr.land/Getting-Started/Installation/).
@@ -78,6 +83,23 @@ with a GPU render node available:
 ./build/hyprland_gtests --gtest_also_run_disabled_tests \
   --gtest_filter=ThinkStage.DISABLED_NestedHeadlessLifecycle
 ```
+
+## Try the guarded portal path in a nested session
+
+From your normal Wayland session, build ThinkStage and pass the path to the
+patched Hyprland executable. The launcher requires Python 3, `bubblewrap`,
+`hyprctl`, and a GPU render node. It starts a separate compositor with only
+render nodes exposed, so it cannot drive a physical output.
+
+```sh
+cargo build --locked
+python examples/nested-stage.py /path/to/patched/Hyprland
+```
+
+Pick one app from the portal's **Windows** tab. The headless output does not
+open a preview window. Close the source or press Ctrl+C to end the test.
+The prototype uses fixed 160x90 BGRx packets from
+[GStreamer AppSink](https://gstreamer.freedesktop.org/documentation/app/appsink.html).
 
 ## Verify
 

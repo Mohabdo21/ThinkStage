@@ -1,35 +1,63 @@
+diff --git a/src/main.cpp b/src/main.cpp
+index ac4a42e..01c3b93 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -54,6 +54,8 @@ static void reapZombieChildrenAutomatically() {
+ }
+ 
+ int main(int argc, char** argv) {
++    if (getenv("HYPRLAND_THINKSTAGE_STDIN") && fcntl(STDIN_FILENO, F_SETFD, FD_CLOEXEC) == -1)
++        return EXIT_FAILURE;
+ 
+     // export HYPRLAND_CMD
+     std::string cmd = argv[0];
 diff --git a/src/output/ThinkStage.cpp b/src/output/ThinkStage.cpp
 new file mode 100644
-index 0000000..376b089
+index 0000000..b3b346a
 --- /dev/null
 +++ b/src/output/ThinkStage.cpp
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,249 @@
 +#include "ThinkStage.hpp"
 +
 +#include <aquamarine/allocator/Swapchain.hpp>
 +#include <aquamarine/output/Output.hpp>
 +#include <gbm.h>
++#include <wayland-server-core.h>
++#include <poll.h>
++#include <sys/socket.h>
 +
 +#include <algorithm>
++#include <cerrno>
++#include <utility>
 +
 +using namespace Monitor;
 +using Hyprutils::Memory::CSharedPointer;
 +
 +static bool disable(Aquamarine::IOutput& output) {
 +    output.state->resetExplicitFences();
-+    output.state->setEnabled(false);
 +    output.state->setBuffer(nullptr);
++    // Aquamarine rejects a committed null buffer even on disable. Discard the
++    // pending frame state so the transaction only carries the enable change.
++    const auto DISCARDED = output.state->snapshot();
++    output.state->consume(DISCARDED);
++    output.state->setEnabled(false);
 +    return output.commit();
 +}
 +
-+static bool submit(Aquamarine::IOutput& output, const CSharedPointer<Aquamarine::IBuffer>& buffer) {
++static bool submit(Aquamarine::IOutput& output, const CSharedPointer<Aquamarine::IBuffer>& buffer, bool modeset = false) {
 +    output.state->resetExplicitFences();
 +    output.state->setBuffer(buffer);
-+    output.state->setEnabled(true);
++    if (modeset || !output.state->state().enabled)
++        output.state->setEnabled(true);
 +    return output.test() && output.commit();
 +}
 +
-+static bool initialize(Aquamarine::IBuffer& buffer, const Hyprutils::Math::Vector2D& size, bool pattern) {
++static bool peerOpen(int fd) {
++    pollfd peer{.fd = fd, .events = POLLRDHUP, .revents = 0};
++    return poll(&peer, 1, 0) == 0;
++}
++
++static bool initialize(Aquamarine::IBuffer& buffer, const Hyprutils::Math::Vector2D& size, bool pattern, std::span<const uint8_t> window = {}) {
 +    const auto [data, format, length] = buffer.beginDataPtr(GBM_BO_TRANSFER_WRITE);
 +    const auto HEIGHT                 = static_cast<size_t>(size.y);
 +    const auto WIDTH                  = static_cast<size_t>(size.x);
@@ -40,7 +68,17 @@ index 0000000..376b089
 +    }
 +
 +    std::fill_n(data, length, uint8_t{0});
-+    if (pattern) {
++    if (!window.empty()) {
++        // Fit the fixed 16:9 transport frame within the output and keep padding black.
++        const auto VIDEO_WIDTH  = std::min(WIDTH, std::max(size_t{1}, HEIGHT * STAGE_FRAME_WIDTH / STAGE_FRAME_HEIGHT));
++        const auto VIDEO_HEIGHT = std::min(HEIGHT, std::max(size_t{1}, WIDTH * STAGE_FRAME_HEIGHT / STAGE_FRAME_WIDTH));
++        for (size_t y = 0; y < VIDEO_HEIGHT; ++y) {
++            auto*      row        = data + (y + (HEIGHT - VIDEO_HEIGHT) / 2) * STRIDE + (WIDTH - VIDEO_WIDTH) / 2 * 4;
++            const auto SOURCE_ROW = y * STAGE_FRAME_HEIGHT / VIDEO_HEIGHT * STAGE_FRAME_WIDTH * 4;
++            for (size_t x = 0; x < VIDEO_WIDTH; ++x)
++                std::copy_n(window.data() + SOURCE_ROW + x * STAGE_FRAME_WIDTH / VIDEO_WIDTH * 4, 3, row + x * 4);
++        }
++    } else if (pattern) {
 +        for (size_t y = 0; y < HEIGHT; ++y) {
 +            auto* row = data + y * STRIDE;
 +            for (size_t x = 0; x < WIDTH; ++x)
@@ -57,7 +95,13 @@ index 0000000..376b089
 +        m_output.reset();
 +        m_black.reset();
 +        m_pattern.reset();
++        m_windowBuffers = {};
++        closeWindowStream();
 +    });
++}
++
++CThinkStage::~CThinkStage() {
++    closeWindowStream();
 +}
 +
 +bool CThinkStage::connected() const {
@@ -119,7 +163,7 @@ index 0000000..376b089
 +
 +bool CThinkStage::presentTestPattern() {
 +    const auto OUTPUT = m_output.lock();
-+    if (!OUTPUT || !m_approved)
++    if (!OUTPUT || !m_approved || !m_pattern)
 +        return false;
 +    if (submit(*OUTPUT, m_pattern))
 +        return true;
@@ -127,12 +171,96 @@ index 0000000..376b089
 +    return false;
 +}
 +
++bool CThinkStage::approveWindowStream() {
++    if (!m_output || !m_black)
++        return false;
++    m_approved = true;
++    return true;
++}
++
++bool CThinkStage::presentWindowFrame(std::span<const uint8_t> pixels) {
++    const auto OUTPUT = m_output.lock();
++    if (!OUTPUT || !m_approved || pixels.size() != STAGE_FRAME_BYTES)
++        return false;
++    if (OUTPUT->pendingPageFlip())
++        return true;
++
++    const auto& SWAPCHAIN = OUTPUT->swapchain;
++    const auto& OPTIONS   = SWAPCHAIN->currentOptions();
++    for (auto& buffer : m_windowBuffers) {
++        if (!buffer) {
++            buffer = SWAPCHAIN->getAllocator()->acquire({.size = OPTIONS.size, .format = OPTIONS.format, .scanout = true, .multigpu = true}, SWAPCHAIN);
++            if (!buffer || buffer == m_black || buffer == m_pattern) {
++                buffer.reset();
++                continue;
++            }
++        }
++        if (buffer == OUTPUT->state->state().buffer || buffer->backendPinCount() || buffer->lockedByBackend)
++            continue;
++        return initialize(*buffer, OPTIONS.size, false, pixels) && (!m_windowSocket.isValid() || peerOpen(m_windowSocket.get())) && submit(*OUTPUT, buffer);
++    }
++    return bool(m_windowBuffers[0] || m_windowBuffers[1]);
++}
++
++bool CThinkStage::attachWindowStream(Hyprutils::OS::CFileDescriptor fd, wl_event_loop* loop) {
++    int       type = 0, domain = 0;
++    socklen_t length = sizeof(int);
++    if (!m_black || m_windowSource || getsockopt(fd.get(), SOL_SOCKET, SO_TYPE, &type, &length) != 0 || type != SOCK_SEQPACKET ||
++        getsockopt(fd.get(), SOL_SOCKET, SO_DOMAIN, &domain, &length) != 0 || domain != AF_UNIX)
++        return false;
++
++    m_windowSocket = std::move(fd);
++    m_windowSource = wl_event_loop_add_fd(
++        loop, m_windowSocket.get(), WL_EVENT_READABLE, [](int, uint32_t mask, void* stage) { return static_cast<CThinkStage*>(stage)->onWindowStream(mask); }, this);
++    if (m_windowSource && send(m_windowSocket.get(), "R", 1, MSG_DONTWAIT | MSG_NOSIGNAL) == 1)
++        return true;
++    closeWindowStream();
++    return false;
++}
++
++void CThinkStage::closeWindowStream() {
++    if (m_windowSource)
++        wl_event_source_remove(std::exchange(m_windowSource, nullptr));
++    if (m_windowSocket.isValid()) {
++        shutdown(m_windowSocket.get(), SHUT_RDWR);
++        m_windowSocket.reset();
++    }
++}
++
++int CThinkStage::onWindowStream(uint32_t mask) {
++    // A close takes precedence over any queued video packets.
++    const auto FD = m_windowSocket.get();
++    if (!(mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) && peerOpen(FD)) {
++        std::array<uint8_t, STAGE_FRAME_BYTES> pixels;
++        const auto                             count = recv(FD, pixels.data(), pixels.size(), MSG_TRUNC | MSG_DONTWAIT);
++        if (count < 0 && (errno == EAGAIN || errno == EINTR))
++            return 0;
++        if (count == static_cast<ssize_t>(pixels.size()) && peerOpen(FD) && approveWindowStream() && presentWindowFrame(pixels))
++            return 0;
++    }
++    // Keep the peer's read half alive until we can acknowledge the black commit.
++    const auto PEER = std::move(m_windowSocket);
++    if (blank()) {
++        // Linux resets a SEQPACKET peer if we close with unread packets.
++        char discarded = 0;
++        for (int i = 0; i < 8; ++i) {
++            if (recv(PEER.get(), &discarded, 1, MSG_TRUNC | MSG_DONTWAIT) <= 0)
++                break;
++        }
++        send(PEER.get(), "B", 1, MSG_DONTWAIT | MSG_NOSIGNAL);
++    }
++    shutdown(PEER.get(), SHUT_RDWR);
++    return 0;
++}
++
 +bool CThinkStage::blank() {
-+    m_approved        = false;
++    m_approved = false;
++    closeWindowStream();
 +    const auto OUTPUT = m_output.lock();
 +    if (!OUTPUT || !m_black)
 +        return false;
-+    if (submit(*OUTPUT, m_black))
++    // A blocking modeset can supersede a page flip that was already queued.
++    if (submit(*OUTPUT, m_black, true))
 +        return true;
 +
 +    disable(*OUTPUT);
@@ -140,15 +268,22 @@ index 0000000..376b089
 +}
 diff --git a/src/output/ThinkStage.hpp b/src/output/ThinkStage.hpp
 new file mode 100644
-index 0000000..f948c2f
+index 0000000..36cae94
 --- /dev/null
 +++ b/src/output/ThinkStage.hpp
-@@ -0,0 +1,31 @@
+@@ -0,0 +1,52 @@
 +#pragma once
 +
 +#include <hyprutils/memory/SharedPtr.hpp>
 +#include <hyprutils/memory/WeakPtr.hpp>
++#include <hyprutils/os/FileDescriptor.hpp>
 +#include <hyprutils/signal/Signal.hpp>
++#include <array>
++#include <cstdint>
++#include <span>
++
++struct wl_event_loop;
++struct wl_event_source;
 +
 +namespace Aquamarine {
 +    class IBuffer;
@@ -156,9 +291,14 @@ index 0000000..f948c2f
 +}
 +
 +namespace Monitor {
++    inline constexpr size_t STAGE_FRAME_WIDTH  = 160;
++    inline constexpr size_t STAGE_FRAME_HEIGHT = 90;
++    inline constexpr size_t STAGE_FRAME_BYTES  = STAGE_FRAME_WIDTH * STAGE_FRAME_HEIGHT * 4;
++
 +    class CThinkStage {
 +      public:
 +        explicit CThinkStage(const Hyprutils::Memory::CSharedPointer<Aquamarine::IOutput>& output);
++        ~CThinkStage();
 +        CThinkStage(const CThinkStage&)            = delete;
 +        CThinkStage& operator=(const CThinkStage&) = delete;
 +
@@ -167,19 +307,28 @@ index 0000000..f948c2f
 +        bool         approveTestPattern();
 +        bool         presentTestPattern();
 +        bool         blank();
++        bool         approveWindowStream();
++        bool         presentWindowFrame(std::span<const uint8_t> pixels);
++        bool         attachWindowStream(Hyprutils::OS::CFileDescriptor fd, wl_event_loop* loop);
 +
 +      private:
-+        Hyprutils::Memory::CWeakPointer<Aquamarine::IOutput>   m_output;
-+        Hyprutils::Memory::CSharedPointer<Aquamarine::IBuffer> m_black, m_pattern;
-+        bool                                                   m_approved = false;
-+        Hyprutils::Signal::CHyprSignalListener                 m_destroy;
++        int                                                                   onWindowStream(uint32_t mask);
++        void                                                                  closeWindowStream();
++
++        Hyprutils::Memory::CWeakPointer<Aquamarine::IOutput>                  m_output;
++        Hyprutils::Memory::CSharedPointer<Aquamarine::IBuffer>                m_black, m_pattern;
++        bool                                                                  m_approved = false;
++        Hyprutils::Signal::CHyprSignalListener                                m_destroy;
++        std::array<Hyprutils::Memory::CSharedPointer<Aquamarine::IBuffer>, 2> m_windowBuffers;
++        Hyprutils::OS::CFileDescriptor                                        m_windowSocket;
++        wl_event_source*                                                      m_windowSource = nullptr;
 +    };
 +}
 diff --git a/src/state/MonitorState.cpp b/src/state/MonitorState.cpp
-index a556c63..d0c37aa 100644
+index a556c63..6f4b34d 100644
 --- a/src/state/MonitorState.cpp
 +++ b/src/state/MonitorState.cpp
-@@ -7,11 +7,13 @@
+@@ -7,12 +7,15 @@
  #include "../config/shared/monitor/MonitorRuleManager.hpp"
  #include "../protocols/ColorManagement.hpp"
  #include "../output/MonitorFrameScheduler.hpp"
@@ -191,9 +340,11 @@ index a556c63..d0c37aa 100644
  
 +#include <cstdlib>
  #include <unordered_set>
++#include <unistd.h>
  
  using namespace State;
-@@ -21,6 +23,8 @@ UP<CMonitorStateTracker>& State::monitorState() {
+ 
+@@ -21,6 +24,8 @@ UP<CMonitorStateTracker>& State::monitorState() {
      return p;
  }
  
@@ -202,7 +353,7 @@ index a556c63..d0c37aa 100644
  CMonitorStateTracker::CMonitorStateTracker() {
      m_listeners.monitorAdded   = Event::bus()->m_events.monitor.added.listen([this](PHLMONITOR m) {
          if (!std::ranges::contains(m_monitors, m))
-@@ -142,6 +146,21 @@ void CMonitorStateTracker::add(PHLMONITOR mon) {
+@@ -142,6 +147,26 @@ void CMonitorStateTracker::add(PHLMONITOR mon) {
  }
  
  void CMonitorStateTracker::add(SP<Aquamarine::IOutput> output) {
@@ -214,9 +365,14 @@ index a556c63..d0c37aa 100644
 +            return;
 +        }
 +        m_stage = makeUnique<Monitor::CThinkStage>(output);
-+        if (m_stage->start())
++        if (m_stage->start()) {
 +            LOG(Log::INFO, "ThinkStage: committed black frame on {}", output->name);
-+        else
++            if (!m_stageSocketUsed && std::getenv("HYPRLAND_THINKSTAGE_STDIN")) {
++                m_stageSocketUsed = true;
++                if (!m_stage->attachWindowStream(Hyprutils::OS::CFileDescriptor{STDIN_FILENO}, g_pCompositor->m_wlEventLoop))
++                    LOG(Log::ERR, "ThinkStage: could not attach the inherited frame socket");
++            }
++        } else
 +            LOG(Log::ERR, "ThinkStage: could not initialize black frame on {}", output->name);
 +        return;
 +    }
@@ -224,7 +380,7 @@ index a556c63..d0c37aa 100644
      add(makeShared<Monitor::CMonitor>(output));
  }
  
-@@ -153,6 +172,7 @@ void CMonitorStateTracker::remove(PHLMONITOR mon) {
+@@ -153,6 +178,7 @@ void CMonitorStateTracker::remove(PHLMONITOR mon) {
  }
  
  void CMonitorStateTracker::finish() {
@@ -233,7 +389,7 @@ index a556c63..d0c37aa 100644
      m_monitors.clear();
  }
 diff --git a/src/state/MonitorState.hpp b/src/state/MonitorState.hpp
-index 9ec1b5d..82e6a14 100644
+index 9ec1b5d..52eead5 100644
 --- a/src/state/MonitorState.hpp
 +++ b/src/state/MonitorState.hpp
 @@ -10,11 +10,15 @@
@@ -253,15 +409,16 @@ index 9ec1b5d..82e6a14 100644
  
          virtual const std::vector<PHLMONITOR>& allMonitors() const override;
          virtual const std::vector<PHLMONITOR>& monitors() const override;
-@@ -35,6 +39,7 @@ namespace State {
+@@ -35,6 +39,8 @@ namespace State {
          std::vector<PHLMONITOR>                    m_monitors;
  
          std::unordered_map<std::string, MONITORID> m_monitorIDMap;
 +        UP<Monitor::CThinkStage>                   m_stage;
++        bool                                      m_stageSocketUsed = false;
  
          struct {
              CHyprSignalListener monitorAdded;
-@@ -44,4 +49,4 @@ namespace State {
+@@ -44,4 +50,4 @@ namespace State {
      };
  
      UP<CMonitorStateTracker>& monitorState();
@@ -270,10 +427,10 @@ index 9ec1b5d..82e6a14 100644
 +}
 diff --git a/tests/output/ThinkStage.cpp b/tests/output/ThinkStage.cpp
 new file mode 100644
-index 0000000..e9b72e9
+index 0000000..e8a0035
 --- /dev/null
 +++ b/tests/output/ThinkStage.cpp
-@@ -0,0 +1,278 @@
+@@ -0,0 +1,350 @@
 +#include <gtest/gtest.h>
 +
 +#include "../../src/output/ThinkStage.hpp"
@@ -281,8 +438,11 @@ index 0000000..e9b72e9
 +#include <aquamarine/backend/Backend.hpp>
 +#include <aquamarine/output/Output.hpp>
 +#include <gbm.h>
++#include <sys/socket.h>
++#include <wayland-server-core.h>
 +
 +#include <algorithm>
++#include <memory>
 +
 +using namespace Aquamarine;
 +using Hyprutils::Memory::CSharedPointer;
@@ -342,8 +502,12 @@ index 0000000..e9b72e9
 +class CStageTestOutput : public Aquamarine::IOutput {
 +  public:
 +    bool commit() override {
++        const auto snapshot = state->snapshot();
++        if ((snapshot.state().committed & COutputState::AQ_OUTPUT_STATE_BUFFER) && !snapshot.state().buffer)
++            return false;
 +        enabledCommits.push_back(state->state().enabled);
 +        events.commit.emit();
++        state->consume(snapshot);
 +        return true;
 +    }
 +
@@ -491,6 +655,63 @@ index 0000000..e9b72e9
 +    EXPECT_EQ(buffer->pixels, (std::array<uint8_t, 16>{}));
 +}
 +
++TEST(ThinkStage, WindowFrameIsRejectedBeforeApprovalAndAfterRevocation) {
++    auto output = makeShared<CStageTestOutput>();
++    setUpStage(*output);
++    Monitor::CThinkStage stage{output};
++    ASSERT_TRUE(stage.start());
++    std::array<uint8_t, Monitor::STAGE_FRAME_BYTES> frame;
++    frame.fill(42);
++    EXPECT_FALSE(stage.presentWindowFrame(frame));
++    ASSERT_TRUE(stage.approveWindowStream());
++    ASSERT_TRUE(stage.presentWindowFrame(frame));
++    const auto* buffer = static_cast<CStageTestBuffer*>(output->state->state().buffer.get());
++    ASSERT_NE(buffer, nullptr);
++    EXPECT_EQ(buffer->pixels[0], 42);
++    ASSERT_TRUE(stage.blank());
++    EXPECT_FALSE(stage.presentWindowFrame(frame));
++    EXPECT_EQ(output->enabledCommits.size(), 3U);
++}
++
++TEST(ThinkStage, SocketShutdownDiscardsQueuedFramesAndCommitsBlack) {
++    std::unique_ptr<wl_event_loop, decltype(&wl_event_loop_destroy)> loop{wl_event_loop_create(), wl_event_loop_destroy};
++    ASSERT_TRUE(loop);
++    auto output = makeShared<CStageTestOutput>();
++    setUpStage(*output);
++    Monitor::CThinkStage stage{output};
++    ASSERT_TRUE(stage.start());
++
++    int descriptors[2]{-1, -1};
++    ASSERT_EQ(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, descriptors), 0);
++    Hyprutils::OS::CFileDescriptor peer{descriptors[0]};
++    Hyprutils::OS::CFileDescriptor receiver{descriptors[1]};
++    auto                           launcherCopy = receiver.duplicate();
++    ASSERT_TRUE(launcherCopy.isValid());
++    ASSERT_TRUE(stage.attachWindowStream(std::move(receiver), loop.get()));
++    char ready = 0;
++    ASSERT_EQ(recv(peer.get(), &ready, 1, MSG_DONTWAIT), 1);
++    ASSERT_EQ(ready, 'R');
++
++    std::array<uint8_t, Monitor::STAGE_FRAME_BYTES> frame;
++    frame.fill(42);
++    ASSERT_EQ(send(peer.get(), frame.data(), frame.size(), MSG_DONTWAIT), frame.size());
++    ASSERT_EQ(wl_event_loop_dispatch(loop.get(), 0), 0);
++    ASSERT_EQ(output->enabledCommits.size(), 2U);
++    EXPECT_EQ(static_cast<CStageTestBuffer*>(output->state->state().buffer.get())->pixels[0], 42);
++
++    frame.fill(99);
++    ASSERT_EQ(send(peer.get(), frame.data(), frame.size(), MSG_DONTWAIT), frame.size());
++    ASSERT_EQ(shutdown(peer.get(), SHUT_WR), 0);
++    ASSERT_EQ(wl_event_loop_dispatch(loop.get(), 0), 0);
++    ASSERT_EQ(output->enabledCommits.size(), 3U);
++    EXPECT_EQ(static_cast<CStageTestBuffer*>(output->state->state().buffer.get())->pixels, (std::array<uint8_t, 16>{}));
++    char blanked = 0;
++    ASSERT_EQ(recv(peer.get(), &blanked, 1, MSG_DONTWAIT), 1);
++    EXPECT_EQ(blanked, 'B');
++    EXPECT_EQ(recv(peer.get(), &blanked, 1, MSG_DONTWAIT), 0);
++    EXPECT_FALSE(stage.presentWindowFrame(frame));
++}
++
 +TEST(ThinkStage, DISABLED_NestedHeadlessLifecycle) {
 +    SBackendImplementationOptions headless;
 +    headless.backendType        = AQ_BACKEND_HEADLESS;
@@ -528,20 +749,28 @@ index 0000000..e9b72e9
 +            blackCommits.push_back(std::all_of(data, data + length, [](uint8_t pixel) { return pixel == 0; }));
 +        buffer->endDataPtr();
 +    };
-+    auto                 observer = output->events.commit.listen(recordCommit);
++    auto                                                             observer = output->events.commit.listen(recordCommit);
++    std::unique_ptr<wl_event_loop, decltype(&wl_event_loop_destroy)> loop{wl_event_loop_create(), wl_event_loop_destroy};
++    ASSERT_TRUE(loop);
 +    Monitor::CThinkStage stage{output};
 +    ASSERT_TRUE(stage.start());
-+    EXPECT_FALSE(stage.presentTestPattern());
-+    ASSERT_TRUE(stage.approveTestPattern());
-+    ASSERT_TRUE(stage.presentTestPattern());
-+    ASSERT_TRUE(stage.blank());
-+    EXPECT_FALSE(stage.presentTestPattern());
++    int descriptors[2]{-1, -1};
++    ASSERT_EQ(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, descriptors), 0);
++    Hyprutils::OS::CFileDescriptor peer{descriptors[0]};
++    ASSERT_TRUE(stage.attachWindowStream(Hyprutils::OS::CFileDescriptor{descriptors[1]}, loop.get()));
++    char ready = 0;
++    ASSERT_EQ(recv(peer.get(), &ready, 1, MSG_DONTWAIT), 1);
++    ASSERT_EQ(ready, 'R');
++    std::array<uint8_t, Monitor::STAGE_FRAME_BYTES> frame;
++    frame.fill(42);
++    ASSERT_EQ(send(peer.get(), frame.data(), frame.size(), MSG_DONTWAIT), frame.size());
++    ASSERT_EQ(wl_event_loop_dispatch(loop.get(), 0), 0);
++    ASSERT_EQ(shutdown(peer.get(), SHUT_RDWR), 0);
++    ASSERT_EQ(wl_event_loop_dispatch(loop.get(), 0), 0);
 +    EXPECT_EQ(blackCommits, (std::vector<bool>{true, false, true}));
 +
-+    ASSERT_TRUE(stage.approveTestPattern());
-+    ASSERT_TRUE(stage.presentTestPattern());
 +    ASSERT_TRUE(output->destroy());
-+    EXPECT_FALSE(stage.presentTestPattern());
++    EXPECT_FALSE(stage.presentWindowFrame(frame));
 +    observer.reset();
 +    output.reset();
 +    ASSERT_TRUE((*headlessBackend)->createOutput("ThinkStageTest"));
@@ -549,6 +778,6 @@ index 0000000..e9b72e9
 +    observer = output->events.commit.listen(recordCommit);
 +    Monitor::CThinkStage replacement{output};
 +    ASSERT_TRUE(replacement.start());
-+    EXPECT_FALSE(replacement.presentTestPattern());
-+    EXPECT_EQ(blackCommits, (std::vector<bool>{true, false, true, false, true}));
++    EXPECT_FALSE(replacement.presentWindowFrame(frame));
++    EXPECT_EQ(blackCommits, (std::vector<bool>{true, false, true, true}));
 +}

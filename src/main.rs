@@ -1,4 +1,5 @@
 mod preview;
+mod stage;
 
 use std::{error::Error, os::fd::OwnedFd, process::ExitCode};
 
@@ -29,9 +30,27 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> Result<()> {
-    preview::require_laptop_display()?;
+    let stage = match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
+        [] => {
+            preview::require_laptop_display()?;
+            None
+        }
+        [mode] if mode == "--stage" => Some(stage::Stage::from_stdin().await?),
+        _ => return Err("usage: thinkstage [--stage]".into()),
+    };
     gst::init()?;
-    for element in ["pipewiresrc", "videoconvert", "waylandsink"] {
+    let elements: &[&str] = if stage.is_some() {
+        &[
+            "pipewiresrc",
+            "watchdog",
+            "videoconvert",
+            "videoscale",
+            "appsink",
+        ]
+    } else {
+        &["pipewiresrc", "videoconvert", "waylandsink"]
+    };
+    for &element in elements {
         if gst::ElementFactory::find(element).is_none() {
             return Err(format!("missing GStreamer element {element}; see README.md").into());
         }
@@ -46,19 +65,32 @@ async fn run() -> Result<()> {
         return Err("the ScreenCast portal does not advertise window capture".into());
     }
     let session = portal.create_session(Default::default()).await?;
-    let result = run_session(&portal, &session).await;
+    let result = run_session(&portal, &session, stage.as_ref()).await;
+    if let Some(stage) = &stage {
+        stage.revoke();
+    }
     // The portal may already have closed the session.
     let _ = session.close().await;
     result
 }
 
-async fn run_session(portal: &Screencast, session: &Session<Screencast>) -> Result<()> {
+async fn run_session(
+    portal: &Screencast,
+    session: &Session<Screencast>,
+    stage: Option<&stage::Stage>,
+) -> Result<()> {
     let closed = session.receive_closed().await?;
     let stop = async {
         tokio::pin!(closed);
         tokio::select! {
             _ = closed.next() => Ok(()),
             signal = tokio::signal::ctrl_c() => Ok(signal?),
+            result = async {
+                match stage {
+                    Some(stage) => stage.wait_for_disconnect().await,
+                    None => std::future::pending().await,
+                }
+            } => result,
         }
     };
     tokio::pin!(stop);
@@ -68,6 +100,15 @@ async fn run_session(portal: &Screencast, session: &Session<Screencast>) -> Resu
         result = &mut stop => return result,
         selected = select_window(portal, session) => selected?,
     };
+    if let Some(stage) = stage {
+        let source = preview::source(&remote, node_id, serial)?;
+        let pipeline = stage.pipeline(&source)?;
+        eprintln!("ThinkStage presentation. Press Ctrl+C to stop.");
+        let playback = preview::play_until(&pipeline, stop, || stage.request_blank()).await;
+        stage.confirm_blank().await?;
+        eprintln!("ThinkStage: guarded output returned to black.");
+        return playback;
+    }
     preview::require_laptop_display()?;
     let pipeline = preview::pipeline(&remote, node_id, serial)?;
     eprintln!("ThinkStage preview. Press Ctrl+C to stop.");
