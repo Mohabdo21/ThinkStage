@@ -28,6 +28,25 @@ monitor or workspace, that selection is rejected. ThinkStage requests no
 persistent permission and stops when the portal closes the session or you
 press Ctrl+C.
 
+## Test external-display hotplug
+
+[`examples/no-signal.lua`](examples/no-signal.lua) is a standalone Hyprland
+0.57 test config for this ThinkPad's `eDP-1` panel. It disables every other
+output, so a newly plugged-in projector should report **No Signal**. This test
+checks the disabled starting state; it does not send a slate over HDMI.
+
+1. Disconnect the projector, save your work, and log out of your normal Hyprland
+   session. Log in on a text console and run:
+
+   ```sh
+   start-hyprland -- --config "$HOME/Documents/GitHub/ThinkStage/examples/no-signal.lua"
+   ```
+
+2. Plug in the projector, then unplug and reconnect it. The laptop panel should
+   stay on and the projector should never show the desktop.
+3. Disconnect the projector, then press **Super+Shift+Esc** to exit the test
+   session. Start your normal session as usual.
+
 ## Verify
 
 ```sh
