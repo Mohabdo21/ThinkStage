@@ -1,0 +1,267 @@
+diff --git a/src/output/ThinkStage.cpp b/src/output/ThinkStage.cpp
+new file mode 100644
+index 0000000..2ebaa1e
+--- /dev/null
++++ b/src/output/ThinkStage.cpp
+@@ -0,0 +1,59 @@
++#include "ThinkStage.hpp"
++
++#include <aquamarine/allocator/Swapchain.hpp>
++#include <aquamarine/output/Output.hpp>
++#include <gbm.h>
++
++#include <algorithm>
++
++bool Monitor::presentBlackStage(Aquamarine::IOutput& output) {
++    auto disable = [&output] {
++        output.state->resetExplicitFences();
++        output.state->setEnabled(false);
++        output.state->setBuffer(nullptr);
++        return output.commit();
++    };
++
++    if (output.state->state().enabled && !disable())
++        return false;
++
++    if (output.nonDesktop || !output.swapchain)
++        return false;
++
++    const auto MODE = output.preferredMode();
++    if (!MODE)
++        return false;
++
++    auto options     = output.swapchain->currentOptions();
++    options.length   = 1;
++    options.size     = MODE->pixelSize;
++    options.format   = DRM_FORMAT_XRGB8888;
++    options.scanout  = true;
++    options.multigpu = true; // Request a linear, CPU-writable buffer.
++    if (options.size.x <= 0 || options.size.y <= 0 || !output.swapchain->reconfigure(options))
++        return false;
++
++    const auto BUFFER = output.swapchain->next(nullptr);
++    if (!BUFFER)
++        return false;
++
++    const auto [data, format, length] = BUFFER->beginDataPtr(GBM_BO_TRANSFER_WRITE);
++    if (!data || format != DRM_FORMAT_XRGB8888 || length / 4 < options.size.x * options.size.y) {
++        BUFFER->endDataPtr();
++        return false;
++    }
++
++    std::fill_n(data, length, uint8_t{0});
++    BUFFER->endDataPtr();
++
++    output.state->resetExplicitFences();
++    output.state->setMode(MODE);
++    output.state->setFormat(options.format);
++    output.state->setBuffer(BUFFER);
++    output.state->setEnabled(true);
++    if (output.test() && output.commit())
++        return true;
++
++    disable();
++    return false;
++}
+diff --git a/src/output/ThinkStage.hpp b/src/output/ThinkStage.hpp
+new file mode 100644
+index 0000000..8f444a1
+--- /dev/null
++++ b/src/output/ThinkStage.hpp
+@@ -0,0 +1,9 @@
++#pragma once
++
++namespace Aquamarine {
++    class IOutput;
++}
++
++namespace Monitor {
++    bool presentBlackStage(Aquamarine::IOutput& output);
++}
+diff --git a/src/state/MonitorState.cpp b/src/state/MonitorState.cpp
+index a556c63..0c90cf8 100644
+--- a/src/state/MonitorState.cpp
++++ b/src/state/MonitorState.cpp
+@@ -7,11 +7,13 @@
+ #include "../config/shared/monitor/MonitorRuleManager.hpp"
+ #include "../protocols/ColorManagement.hpp"
+ #include "../output/MonitorFrameScheduler.hpp"
++#include "../output/ThinkStage.hpp"
+ #include "../Compositor.hpp"
+ #include "../managers/input/InputManager.hpp"
+ #include "../pointer/PointerManager.hpp"
+ #include "../pointer/PointerController.hpp"
+ 
++#include <cstdlib>
+ #include <unordered_set>
+ 
+ using namespace State;
+@@ -142,6 +144,16 @@ void CMonitorStateTracker::add(PHLMONITOR mon) {
+ }
+ 
+ void CMonitorStateTracker::add(SP<Aquamarine::IOutput> output) {
++    const auto* const stage = std::getenv("HYPRLAND_THINKSTAGE_OUTPUT");
++    if (stage && output->name == stage) {
++        // Reserve the output before it can become part of the desktop layout.
++        if (Monitor::presentBlackStage(*output))
++            LOG(Log::INFO, "ThinkStage: committed black frame on {}", output->name);
++        else
++            LOG(Log::ERR, "ThinkStage: could not initialize black frame on {}", output->name);
++        return;
++    }
++
+     add(makeShared<Monitor::CMonitor>(output));
+ }
+ 
+diff --git a/tests/output/ThinkStage.cpp b/tests/output/ThinkStage.cpp
+new file mode 100644
+index 0000000..0334fa4
+--- /dev/null
++++ b/tests/output/ThinkStage.cpp
+@@ -0,0 +1,146 @@
++#include <gtest/gtest.h>
++
++#include "../../src/output/ThinkStage.hpp"
++#include <aquamarine/allocator/Swapchain.hpp>
++#include <aquamarine/backend/Backend.hpp>
++#include <aquamarine/output/Output.hpp>
++
++using namespace Aquamarine;
++using Hyprutils::Memory::CSharedPointer;
++using Hyprutils::Memory::makeShared;
++
++class CStageTestBuffer : public IBuffer {
++  public:
++    eBufferCapability caps() override {
++        return BUFFER_CAPABILITY_DATAPTR;
++    }
++    eBufferType type() override {
++        return BUFFER_TYPE_MISC;
++    }
++    void update(const Hyprutils::Math::CRegion&) override {
++        ;
++    }
++    bool isSynchronous() override {
++        return true;
++    }
++    bool good() override {
++        return true;
++    }
++
++    std::tuple<uint8_t*, uint32_t, size_t> beginDataPtr(uint32_t) override {
++        mapped = true;
++        return {pixels.data(), DRM_FORMAT_XRGB8888, pixels.size()};
++    }
++
++    void endDataPtr() override {
++        mapped = false;
++    }
++
++    std::array<uint8_t, 16> pixels{255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255};
++    bool                    mapped = false;
++};
++
++class CStageTestAllocator : public IAllocator {
++  public:
++    CSharedPointer<IBuffer> acquire(const SAllocatorBufferParams&, CSharedPointer<CSwapchain>) override {
++        return buffer;
++    }
++    CSharedPointer<CBackend> getBackend() override {
++        return backend;
++    }
++    int drmFD() override {
++        return -1;
++    }
++    eAllocatorType type() override {
++        return AQ_ALLOCATOR_TYPE_GBM;
++    }
++
++    CSharedPointer<CStageTestBuffer> buffer = makeShared<CStageTestBuffer>();
++    CSharedPointer<CBackend>         backend;
++};
++
++class CStageTestOutput : public Aquamarine::IOutput {
++  public:
++    bool commit() override {
++        enabledCommits.push_back(state->state().enabled);
++        events.commit.emit();
++        return true;
++    }
++
++    bool test() override {
++        ++tests;
++        return acceptsTest;
++    }
++
++    Hyprutils::Memory::CSharedPointer<Aquamarine::IBackendImplementation> getBackend() override {
++        return nullptr;
++    }
++    std::vector<Aquamarine::SDRMFormat> getRenderFormats() override {
++        return {};
++    }
++    bool pendingPageFlip() override {
++        return false;
++    }
++    bool pendingIdleFrame() override {
++        return false;
++    }
++
++    std::vector<bool> enabledCommits;
++    int               tests       = 0;
++    bool              acceptsTest = true;
++};
++
++static CSharedPointer<CStageTestBuffer> setUpStage(CStageTestOutput& output) {
++    SBackendImplementationOptions config;
++    config.backendType = AQ_BACKEND_HEADLESS;
++    auto allocator     = makeShared<CStageTestAllocator>();
++    allocator->backend = CBackend::create({config}, SBackendOptions{});
++    output.swapchain   = CSwapchain::create(allocator, allocator->backend->getImplementations().front());
++    auto mode          = makeShared<SOutputMode>();
++    mode->pixelSize    = {2, 2};
++    mode->refreshRate  = 60000;
++    mode->preferred    = true;
++    output.modes.emplace_back(mode);
++    return allocator->buffer;
++}
++
++TEST(ThinkStage, NeverEnablesWithoutASwapchain) {
++    CStageTestOutput output;
++    EXPECT_FALSE(Monitor::presentBlackStage(output));
++    EXPECT_FALSE(output.state->state().enabled);
++    EXPECT_EQ(output.tests, 0);
++    EXPECT_TRUE(output.enabledCommits.empty());
++}
++
++TEST(ThinkStage, DisablesAnAlreadyEnabledOutputBeforePreparingAFrame) {
++    CStageTestOutput output;
++    output.state->setEnabled(true);
++    EXPECT_FALSE(Monitor::presentBlackStage(output));
++    EXPECT_FALSE(output.state->state().enabled);
++    EXPECT_EQ(output.enabledCommits, std::vector<bool>{false});
++}
++
++TEST(ThinkStage, FirstEnabledCommitHasAnInitializedBlackBuffer) {
++    CStageTestOutput output;
++    const auto       buffer   = setUpStage(output);
++    auto             observed = output.events.commit.listen([&] {
++        EXPECT_FALSE(buffer->mapped);
++        EXPECT_EQ((std::array<uint8_t, 16>{}), buffer->pixels);
++        EXPECT_EQ(buffer.get(), output.state->state().buffer.get());
++    });
++
++    EXPECT_TRUE(Monitor::presentBlackStage(output));
++    EXPECT_EQ(output.tests, 1);
++    EXPECT_EQ(output.enabledCommits, std::vector<bool>{true});
++}
++
++TEST(ThinkStage, RejectsAnOutputThatFailsTestOnly) {
++    CStageTestOutput output;
++    setUpStage(output);
++    output.acceptsTest = false;
++
++    EXPECT_FALSE(Monitor::presentBlackStage(output));
++    EXPECT_EQ(output.tests, 1);
++    EXPECT_EQ(output.enabledCommits, std::vector<bool>{false});
++    EXPECT_FALSE(output.state->state().buffer);
++}

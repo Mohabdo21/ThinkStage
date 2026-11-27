@@ -47,6 +47,30 @@ checks the disabled starting state; it does not send a slate over HDMI.
 3. Disconnect the projector, then press **Super+Shift+Esc** to exit the test
    session. Start your normal session as usual.
 
+## First-frame guard prototype
+
+[`patches/hyprland-0.57.2-first-frame.patch`](patches/hyprland-0.57.2-first-frame.patch)
+applies to a separate checkout of Hyprland `v0.57.2`. Set
+`HYPRLAND_THINKSTAGE_OUTPUT` to one exact connector name in the patched
+compositor's launch environment. Use the standalone `no-signal.lua` config
+alongside it so other external outputs stay disabled.
+
+The patch reserves that connector before it enters Hyprland's desktop layout.
+It allocates and clears an XRGB8888 buffer, tests the output state, and submits
+the buffer with the enable commit. Preparation or test failure leaves the
+output unavailable to desktop rendering.
+[Hyprland's monitor code](https://github.com/hyprwm/Hyprland/blob/v0.57.2/src/output/Monitor.cpp)
+can commit a buffer before normal render hooks run; the prototype instead uses
+the output transaction described in the [Linux DRM/KMS documentation](https://docs.kernel.org/gpu/drm-kms.html).
+
+Use a nested session for this prototype. A headless output checks compositor
+routing and buffer preparation; it cannot verify physical HDMI scanout,
+hotplug or resume behavior. The reserved output only receives a black frame.
+
+Apply the patch from the separate Hyprland checkout and build using
+[Hyprland's build instructions](https://wiki.hypr.land/Getting-Started/Installation/).
+The patch includes the `ThinkStage.*` tests for Hyprland's debug test build.
+
 ## Verify
 
 ```sh
