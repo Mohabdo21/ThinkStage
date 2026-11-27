@@ -2,7 +2,8 @@
 
 ThinkStage is a Hyprland presentation tool in development for ThinkPads. The
 goal is to show a selected window on an external display while keeping the
-rest of your desktop private.
+rest of your desktop private. The laptop preview and nested prototype are
+available for testing. Physical HDMI behavior has not been verified.
 
 ## Run the laptop preview
 
@@ -12,9 +13,10 @@ the monitor list before opening the picker and again before starting playback.
 The preview is an ordinary Wayland window; it does not control what a projector
 can show if you hotplug one.
 
-On Arch, the build uses Cargo, `pkgconf`, and `gstreamer`. The preview uses
-`xdg-desktop-portal-hyprland`, PipeWire, and the GStreamer elements from
-`gst-plugin-pipewire`, `gst-plugins-base-libs`, and `gst-plugins-bad-libs`.
+On Arch, run from a Hyprland session with PipeWire and
+`xdg-desktop-portal-hyprland` working. The ThinkStage build and both demos use
+the `rust`, `pkgconf`, `gstreamer`, `gst-plugins-base-libs`,
+`gst-plugins-bad-libs`, and `gst-plugin-pipewire` packages.
 
 ```sh
 cargo run --locked
@@ -36,10 +38,11 @@ output, so a newly plugged-in projector should report **No Signal**. This test
 checks the disabled starting state; it does not send a slate over HDMI.
 
 1. Disconnect the projector, save your work, and log out of your normal Hyprland
-   session. Log in on a text console and run:
+   session. Log in on a text console, change to the ThinkStage checkout, and
+   run:
 
    ```sh
-   start-hyprland -- --config "$HOME/Documents/GitHub/ThinkStage/examples/no-signal.lua"
+   start-hyprland -- --config "$PWD/examples/no-signal.lua"
    ```
 
 2. Plug in the projector, then unplug and reconnect it. The laptop panel should
@@ -73,8 +76,31 @@ seconds. On stop, ThinkStage waits for the compositor to confirm the black
 commit. Run the launcher again to make another selection. Headless tests cannot
 verify physical HDMI scanout, hotplug or resume.
 
-Apply the patch from the separate Hyprland checkout and build using
-[Hyprland's build instructions](https://wiki.hypr.land/Getting-Started/Installation/).
+### Build the patched compositor
+
+Follow [Hyprland's build instructions](https://wiki.hypr.land/Getting-Started/Installation/)
+for the system dependencies. On Arch with Hyprland already installed, check
+that `base-devel`, `cmake`, `clang`, `hyprwayland-scanner`,
+`hyprland-protocols`, and `xorgproto` are also installed. The prototype was
+tested with Aquamarine `0.16.0`.
+
+From the root of your ThinkStage checkout:
+
+```sh
+hyprland="$PWD/../Hyprland-ThinkStage"
+git clone --recurse-submodules --branch v0.57.2 \
+  https://github.com/hyprwm/Hyprland.git "$hyprland"
+git -C "$hyprland" apply --check "$PWD/patches/hyprland-0.57.2-first-frame.patch"
+git -C "$hyprland" apply "$PWD/patches/hyprland-0.57.2-first-frame.patch"
+cmake -S "$hyprland" -B "$hyprland/build" \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++
+cmake --build "$hyprland/build" --target Hyprland --parallel 4
+```
+
+Use `"$hyprland/build/Hyprland"` for the nested demo. You don't need to
+install this build or replace your system compositor. Upstream code in the
+patch retains [Hyprland's license](patches/Hyprland-LICENSE).
+
 The patch includes the `ThinkStage.*` tests for Hyprland's debug test build.
 The real-buffer lifecycle test is opt-in. Run it inside a Wayland session
 with a GPU render node available:
@@ -86,14 +112,14 @@ with a GPU render node available:
 
 ## Try the guarded portal path in a nested session
 
-From your normal Wayland session, build ThinkStage and pass the path to the
-patched Hyprland executable. The launcher requires Python 3, `bubblewrap`,
-`hyprctl`, and a GPU render node. It starts a separate compositor with only
-render nodes exposed, so it cannot drive a physical output.
+From the ThinkStage checkout in your normal Wayland session, build ThinkStage
+and pass the path to the patched executable. The launcher requires Python 3,
+`bubblewrap`, `hyprctl`, and a GPU render node. It starts a separate compositor
+with only render nodes exposed, so it cannot drive a physical output.
 
 ```sh
 cargo build --locked
-python examples/nested-stage.py /path/to/patched/Hyprland
+python examples/nested-stage.py "$PWD/../Hyprland-ThinkStage/build/Hyprland"
 ```
 
 Pick one app from the portal's **Windows** tab. The headless output does not
