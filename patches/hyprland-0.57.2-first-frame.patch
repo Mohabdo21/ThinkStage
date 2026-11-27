@@ -1,9 +1,9 @@
 diff --git a/src/output/ThinkStage.cpp b/src/output/ThinkStage.cpp
 new file mode 100644
-index 0000000..2ebaa1e
+index 0000000..376b089
 --- /dev/null
 +++ b/src/output/ThinkStage.cpp
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,134 @@
 +#include "ThinkStage.hpp"
 +
 +#include <aquamarine/allocator/Swapchain.hpp>
@@ -12,74 +12,171 @@ index 0000000..2ebaa1e
 +
 +#include <algorithm>
 +
-+bool Monitor::presentBlackStage(Aquamarine::IOutput& output) {
-+    auto disable = [&output] {
-+        output.state->resetExplicitFences();
-+        output.state->setEnabled(false);
-+        output.state->setBuffer(nullptr);
-+        return output.commit();
-+    };
++using namespace Monitor;
++using Hyprutils::Memory::CSharedPointer;
 +
-+    if (output.state->state().enabled && !disable())
++static bool disable(Aquamarine::IOutput& output) {
++    output.state->resetExplicitFences();
++    output.state->setEnabled(false);
++    output.state->setBuffer(nullptr);
++    return output.commit();
++}
++
++static bool submit(Aquamarine::IOutput& output, const CSharedPointer<Aquamarine::IBuffer>& buffer) {
++    output.state->resetExplicitFences();
++    output.state->setBuffer(buffer);
++    output.state->setEnabled(true);
++    return output.test() && output.commit();
++}
++
++static bool initialize(Aquamarine::IBuffer& buffer, const Hyprutils::Math::Vector2D& size, bool pattern) {
++    const auto [data, format, length] = buffer.beginDataPtr(GBM_BO_TRANSFER_WRITE);
++    const auto HEIGHT                 = static_cast<size_t>(size.y);
++    const auto WIDTH                  = static_cast<size_t>(size.x);
++    const auto STRIDE                 = length / HEIGHT;
++    if (!data || format != DRM_FORMAT_XRGB8888 || STRIDE / 4 < WIDTH || length % HEIGHT != 0) {
++        buffer.endDataPtr();
++        return false;
++    }
++
++    std::fill_n(data, length, uint8_t{0});
++    if (pattern) {
++        for (size_t y = 0; y < HEIGHT; ++y) {
++            auto* row = data + y * STRIDE;
++            for (size_t x = 0; x < WIDTH; ++x)
++                row[x * 4 + (x < WIDTH / 2 ? 2 : 0)] = 255;
++        }
++    }
++    buffer.endDataPtr();
++    return true;
++}
++
++CThinkStage::CThinkStage(const CSharedPointer<Aquamarine::IOutput>& output) : m_output(output) {
++    m_destroy = output->events.destroy.listen([this] {
++        m_approved = false;
++        m_output.reset();
++        m_black.reset();
++        m_pattern.reset();
++    });
++}
++
++bool CThinkStage::connected() const {
++    return !!m_output;
++}
++
++bool CThinkStage::start() {
++    const auto OUTPUT = m_output.lock();
++    if (!OUTPUT || m_black)
++        return false;
++    if (OUTPUT->state->state().enabled && !disable(*OUTPUT))
++        return false;
++    if (OUTPUT->nonDesktop || !OUTPUT->swapchain)
 +        return false;
 +
-+    if (output.nonDesktop || !output.swapchain)
-+        return false;
-+
-+    const auto MODE = output.preferredMode();
++    const auto MODE = OUTPUT->preferredMode();
 +    if (!MODE)
 +        return false;
 +
-+    auto options     = output.swapchain->currentOptions();
++    auto options     = OUTPUT->swapchain->currentOptions();
 +    options.length   = 1;
 +    options.size     = MODE->pixelSize;
 +    options.format   = DRM_FORMAT_XRGB8888;
 +    options.scanout  = true;
 +    options.multigpu = true; // Request a linear, CPU-writable buffer.
-+    if (options.size.x <= 0 || options.size.y <= 0 || !output.swapchain->reconfigure(options))
++    if (options.size.x < 1 || options.size.y < 1 || !OUTPUT->swapchain->reconfigure(options))
 +        return false;
 +
-+    const auto BUFFER = output.swapchain->next(nullptr);
-+    if (!BUFFER)
++    const auto BUFFER = OUTPUT->swapchain->next(nullptr);
++    if (!BUFFER || !initialize(*BUFFER, options.size, false))
 +        return false;
 +
-+    const auto [data, format, length] = BUFFER->beginDataPtr(GBM_BO_TRANSFER_WRITE);
-+    if (!data || format != DRM_FORMAT_XRGB8888 || length / 4 < options.size.x * options.size.y) {
-+        BUFFER->endDataPtr();
++    OUTPUT->state->setMode(MODE);
++    OUTPUT->state->setFormat(options.format);
++    if (!submit(*OUTPUT, BUFFER)) {
++        disable(*OUTPUT);
 +        return false;
 +    }
++    m_black = BUFFER;
++    return true;
++}
 +
-+    std::fill_n(data, length, uint8_t{0});
-+    BUFFER->endDataPtr();
++bool CThinkStage::approveTestPattern() {
++    const auto OUTPUT = m_output.lock();
++    if (!OUTPUT || !m_black)
++        return false;
 +
-+    output.state->resetExplicitFences();
-+    output.state->setMode(MODE);
-+    output.state->setFormat(options.format);
-+    output.state->setBuffer(BUFFER);
-+    output.state->setEnabled(true);
-+    if (output.test() && output.commit())
++    if (!m_pattern) {
++        const auto& OPTIONS = OUTPUT->swapchain->currentOptions();
++        const auto  BUFFER  = OUTPUT->swapchain->getAllocator()->acquire({.size = OPTIONS.size, .format = OPTIONS.format, .scanout = true, .multigpu = true}, OUTPUT->swapchain);
++        if (!BUFFER || BUFFER == m_black || !initialize(*BUFFER, OPTIONS.size, true))
++            return false;
++        m_pattern = BUFFER;
++    }
++
++    m_approved = true;
++    return true;
++}
++
++bool CThinkStage::presentTestPattern() {
++    const auto OUTPUT = m_output.lock();
++    if (!OUTPUT || !m_approved)
++        return false;
++    if (submit(*OUTPUT, m_pattern))
++        return true;
++    blank();
++    return false;
++}
++
++bool CThinkStage::blank() {
++    m_approved        = false;
++    const auto OUTPUT = m_output.lock();
++    if (!OUTPUT || !m_black)
++        return false;
++    if (submit(*OUTPUT, m_black))
 +        return true;
 +
-+    disable();
++    disable(*OUTPUT);
 +    return false;
 +}
 diff --git a/src/output/ThinkStage.hpp b/src/output/ThinkStage.hpp
 new file mode 100644
-index 0000000..8f444a1
+index 0000000..f948c2f
 --- /dev/null
 +++ b/src/output/ThinkStage.hpp
-@@ -0,0 +1,9 @@
+@@ -0,0 +1,31 @@
 +#pragma once
 +
++#include <hyprutils/memory/SharedPtr.hpp>
++#include <hyprutils/memory/WeakPtr.hpp>
++#include <hyprutils/signal/Signal.hpp>
++
 +namespace Aquamarine {
++    class IBuffer;
 +    class IOutput;
 +}
 +
 +namespace Monitor {
-+    bool presentBlackStage(Aquamarine::IOutput& output);
++    class CThinkStage {
++      public:
++        explicit CThinkStage(const Hyprutils::Memory::CSharedPointer<Aquamarine::IOutput>& output);
++        CThinkStage(const CThinkStage&)            = delete;
++        CThinkStage& operator=(const CThinkStage&) = delete;
++
++        bool         start();
++        bool         connected() const;
++        bool         approveTestPattern();
++        bool         presentTestPattern();
++        bool         blank();
++
++      private:
++        Hyprutils::Memory::CWeakPointer<Aquamarine::IOutput>   m_output;
++        Hyprutils::Memory::CSharedPointer<Aquamarine::IBuffer> m_black, m_pattern;
++        bool                                                   m_approved = false;
++        Hyprutils::Signal::CHyprSignalListener                 m_destroy;
++    };
 +}
 diff --git a/src/state/MonitorState.cpp b/src/state/MonitorState.cpp
-index a556c63..0c90cf8 100644
+index a556c63..d0c37aa 100644
 --- a/src/state/MonitorState.cpp
 +++ b/src/state/MonitorState.cpp
 @@ -7,11 +7,13 @@
@@ -96,14 +193,28 @@ index a556c63..0c90cf8 100644
  #include <unordered_set>
  
  using namespace State;
-@@ -142,6 +144,16 @@ void CMonitorStateTracker::add(PHLMONITOR mon) {
+@@ -21,6 +23,8 @@ UP<CMonitorStateTracker>& State::monitorState() {
+     return p;
+ }
+ 
++CMonitorStateTracker::~CMonitorStateTracker() = default;
++
+ CMonitorStateTracker::CMonitorStateTracker() {
+     m_listeners.monitorAdded   = Event::bus()->m_events.monitor.added.listen([this](PHLMONITOR m) {
+         if (!std::ranges::contains(m_monitors, m))
+@@ -142,6 +146,21 @@ void CMonitorStateTracker::add(PHLMONITOR mon) {
  }
  
  void CMonitorStateTracker::add(SP<Aquamarine::IOutput> output) {
 +    const auto* const stage = std::getenv("HYPRLAND_THINKSTAGE_OUTPUT");
 +    if (stage && output->name == stage) {
 +        // Reserve the output before it can become part of the desktop layout.
-+        if (Monitor::presentBlackStage(*output))
++        if (m_stage && m_stage->connected()) {
++            LOG(Log::ERR, "ThinkStage: another output named {} is already reserved", output->name);
++            return;
++        }
++        m_stage = makeUnique<Monitor::CThinkStage>(output);
++        if (m_stage->start())
 +            LOG(Log::INFO, "ThinkStage: committed black frame on {}", output->name);
 +        else
 +            LOG(Log::ERR, "ThinkStage: could not initialize black frame on {}", output->name);
@@ -113,18 +224,65 @@ index a556c63..0c90cf8 100644
      add(makeShared<Monitor::CMonitor>(output));
  }
  
+@@ -153,6 +172,7 @@ void CMonitorStateTracker::remove(PHLMONITOR mon) {
+ }
+ 
+ void CMonitorStateTracker::finish() {
++    m_stage.reset();
+     m_realMonitors.clear();
+     m_monitors.clear();
+ }
+diff --git a/src/state/MonitorState.hpp b/src/state/MonitorState.hpp
+index 9ec1b5d..82e6a14 100644
+--- a/src/state/MonitorState.hpp
++++ b/src/state/MonitorState.hpp
+@@ -10,11 +10,15 @@
+ #include "../helpers/signal/Signal.hpp"
+ #include "../SharedDefs.hpp"
+ 
++namespace Monitor {
++    class CThinkStage;
++}
++
+ namespace State {
+     class CMonitorStateTracker : public IMonitorStateTracker {
+       public:
+         CMonitorStateTracker();
+-        virtual ~CMonitorStateTracker() override = default;
++        virtual ~CMonitorStateTracker() override;
+ 
+         virtual const std::vector<PHLMONITOR>& allMonitors() const override;
+         virtual const std::vector<PHLMONITOR>& monitors() const override;
+@@ -35,6 +39,7 @@ namespace State {
+         std::vector<PHLMONITOR>                    m_monitors;
+ 
+         std::unordered_map<std::string, MONITORID> m_monitorIDMap;
++        UP<Monitor::CThinkStage>                   m_stage;
+ 
+         struct {
+             CHyprSignalListener monitorAdded;
+@@ -44,4 +49,4 @@ namespace State {
+     };
+ 
+     UP<CMonitorStateTracker>& monitorState();
+-}
+\ No newline at end of file
++}
 diff --git a/tests/output/ThinkStage.cpp b/tests/output/ThinkStage.cpp
 new file mode 100644
-index 0000000..0334fa4
+index 0000000..e9b72e9
 --- /dev/null
 +++ b/tests/output/ThinkStage.cpp
-@@ -0,0 +1,146 @@
+@@ -0,0 +1,278 @@
 +#include <gtest/gtest.h>
 +
 +#include "../../src/output/ThinkStage.hpp"
 +#include <aquamarine/allocator/Swapchain.hpp>
 +#include <aquamarine/backend/Backend.hpp>
 +#include <aquamarine/output/Output.hpp>
++#include <gbm.h>
++
++#include <algorithm>
 +
 +using namespace Aquamarine;
 +using Hyprutils::Memory::CSharedPointer;
@@ -164,7 +322,7 @@ index 0000000..0334fa4
 +class CStageTestAllocator : public IAllocator {
 +  public:
 +    CSharedPointer<IBuffer> acquire(const SAllocatorBufferParams&, CSharedPointer<CSwapchain>) override {
-+        return buffer;
++        return allocations++ == 0 ? buffer : makeShared<CStageTestBuffer>();
 +    }
 +    CSharedPointer<CBackend> getBackend() override {
 +        return backend;
@@ -178,6 +336,7 @@ index 0000000..0334fa4
 +
 +    CSharedPointer<CStageTestBuffer> buffer = makeShared<CStageTestBuffer>();
 +    CSharedPointer<CBackend>         backend;
++    size_t                           allocations = 0;
 +};
 +
 +class CStageTestOutput : public Aquamarine::IOutput {
@@ -226,42 +385,170 @@ index 0000000..0334fa4
 +}
 +
 +TEST(ThinkStage, NeverEnablesWithoutASwapchain) {
-+    CStageTestOutput output;
-+    EXPECT_FALSE(Monitor::presentBlackStage(output));
-+    EXPECT_FALSE(output.state->state().enabled);
-+    EXPECT_EQ(output.tests, 0);
-+    EXPECT_TRUE(output.enabledCommits.empty());
++    auto                 output = makeShared<CStageTestOutput>();
++    Monitor::CThinkStage stage{output};
++    EXPECT_FALSE(stage.start());
++    EXPECT_FALSE(output->state->state().enabled);
++    EXPECT_EQ(output->tests, 0);
++    EXPECT_TRUE(output->enabledCommits.empty());
 +}
 +
 +TEST(ThinkStage, DisablesAnAlreadyEnabledOutputBeforePreparingAFrame) {
-+    CStageTestOutput output;
-+    output.state->setEnabled(true);
-+    EXPECT_FALSE(Monitor::presentBlackStage(output));
-+    EXPECT_FALSE(output.state->state().enabled);
-+    EXPECT_EQ(output.enabledCommits, std::vector<bool>{false});
++    auto                 output = makeShared<CStageTestOutput>();
++    Monitor::CThinkStage stage{output};
++    output->state->setEnabled(true);
++    EXPECT_FALSE(stage.start());
++    EXPECT_FALSE(output->state->state().enabled);
++    EXPECT_EQ(output->enabledCommits, std::vector<bool>{false});
 +}
 +
 +TEST(ThinkStage, FirstEnabledCommitHasAnInitializedBlackBuffer) {
-+    CStageTestOutput output;
-+    const auto       buffer   = setUpStage(output);
-+    auto             observed = output.events.commit.listen([&] {
++    auto                 output = makeShared<CStageTestOutput>();
++    const auto           buffer = setUpStage(*output);
++    Monitor::CThinkStage stage{output};
++    auto                 observed = output->events.commit.listen([&] {
 +        EXPECT_FALSE(buffer->mapped);
 +        EXPECT_EQ((std::array<uint8_t, 16>{}), buffer->pixels);
-+        EXPECT_EQ(buffer.get(), output.state->state().buffer.get());
++        EXPECT_EQ(buffer.get(), output->state->state().buffer.get());
 +    });
 +
-+    EXPECT_TRUE(Monitor::presentBlackStage(output));
-+    EXPECT_EQ(output.tests, 1);
-+    EXPECT_EQ(output.enabledCommits, std::vector<bool>{true});
++    EXPECT_TRUE(stage.start());
++    EXPECT_EQ(output->tests, 1);
++    EXPECT_EQ(output->enabledCommits, std::vector<bool>{true});
 +}
 +
 +TEST(ThinkStage, RejectsAnOutputThatFailsTestOnly) {
-+    CStageTestOutput output;
-+    setUpStage(output);
-+    output.acceptsTest = false;
++    auto output = makeShared<CStageTestOutput>();
++    setUpStage(*output);
++    Monitor::CThinkStage stage{output};
++    output->acceptsTest = false;
 +
-+    EXPECT_FALSE(Monitor::presentBlackStage(output));
-+    EXPECT_EQ(output.tests, 1);
-+    EXPECT_EQ(output.enabledCommits, std::vector<bool>{false});
-+    EXPECT_FALSE(output.state->state().buffer);
++    EXPECT_FALSE(stage.start());
++    EXPECT_EQ(output->tests, 1);
++    EXPECT_EQ(output->enabledCommits, std::vector<bool>{false});
++    EXPECT_FALSE(output->state->state().buffer);
++}
++
++TEST(ThinkStage, FailedBlankStillRevokesApprovalAndAttemptsDisable) {
++    auto output = makeShared<CStageTestOutput>();
++    setUpStage(*output);
++    Monitor::CThinkStage stage{output};
++    ASSERT_TRUE(stage.start());
++    ASSERT_TRUE(stage.approveTestPattern());
++    ASSERT_TRUE(stage.presentTestPattern());
++
++    output->acceptsTest = false;
++    EXPECT_FALSE(stage.blank());
++    EXPECT_FALSE(stage.presentTestPattern());
++    EXPECT_EQ(output->enabledCommits, (std::vector<bool>{true, true, false}));
++    EXPECT_FALSE(output->state->state().buffer);
++}
++
++TEST(ThinkStage, RequiresApprovalAndRevokesItOnBlank) {
++    auto output = makeShared<CStageTestOutput>();
++    setUpStage(*output);
++    std::vector<std::array<uint8_t, 16>> frames;
++    auto                                 observed = output->events.commit.listen([&] {
++        const auto& state = output->state->state();
++        if (state.enabled)
++            frames.push_back(static_cast<CStageTestBuffer*>(state.buffer.get())->pixels);
++    });
++
++    Monitor::CThinkStage                 stage{output};
++    ASSERT_TRUE(stage.start());
++    EXPECT_FALSE(stage.presentTestPattern());
++    ASSERT_EQ(frames.size(), 1U);
++
++    ASSERT_TRUE(stage.approveTestPattern());
++    ASSERT_TRUE(stage.presentTestPattern());
++    ASSERT_TRUE(stage.blank());
++    EXPECT_FALSE(stage.presentTestPattern());
++
++    const std::array<uint8_t, 16> black{};
++    const std::array<uint8_t, 16> pattern{0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0};
++    EXPECT_EQ(frames, (std::vector{black, pattern, black}));
++}
++
++TEST(ThinkStage, DisconnectInvalidatesApprovalEvenWhenTheOldOutputIsStillAlive) {
++    auto output = makeShared<CStageTestOutput>();
++    setUpStage(*output);
++    Monitor::CThinkStage stage{output};
++    ASSERT_TRUE(stage.start());
++    ASSERT_TRUE(stage.approveTestPattern());
++    ASSERT_TRUE(stage.presentTestPattern());
++    output->events.destroy.emit();
++    EXPECT_FALSE(stage.connected());
++    EXPECT_FALSE(stage.presentTestPattern());
++    EXPECT_EQ(output->enabledCommits.size(), 2U);
++
++    auto replacement = makeShared<CStageTestOutput>();
++    setUpStage(*replacement);
++    Monitor::CThinkStage reconnected{replacement};
++    ASSERT_TRUE(reconnected.start());
++    EXPECT_FALSE(reconnected.presentTestPattern());
++    const auto* buffer = static_cast<CStageTestBuffer*>(replacement->state->state().buffer.get());
++    ASSERT_NE(buffer, nullptr);
++    EXPECT_EQ(buffer->pixels, (std::array<uint8_t, 16>{}));
++}
++
++TEST(ThinkStage, DISABLED_NestedHeadlessLifecycle) {
++    SBackendImplementationOptions headless;
++    headless.backendType        = AQ_BACKEND_HEADLESS;
++    headless.backendRequestMode = AQ_BACKEND_REQUEST_MANDATORY;
++    SBackendImplementationOptions wayland;
++    wayland.backendType        = AQ_BACKEND_WAYLAND;
++    wayland.backendRequestMode = AQ_BACKEND_REQUEST_MANDATORY;
++    const auto backend         = CBackend::create({headless, wayland}, SBackendOptions{});
++    ASSERT_TRUE(backend);
++    ASSERT_TRUE(backend->start());
++
++    const auto& implementations = backend->getImplementations();
++    const auto  headlessBackend = std::ranges::find_if(implementations, [](const auto& impl) { return impl->type() == AQ_BACKEND_HEADLESS; });
++    ASSERT_NE(headlessBackend, implementations.end());
++
++    CSharedPointer<IOutput> output;
++    auto                    connection = backend->events.newOutput.listen([&](const CSharedPointer<IOutput>& candidate) {
++        if (candidate->name == "ThinkStageTest")
++            output = candidate;
++    });
++    ASSERT_TRUE((*headlessBackend)->createOutput("ThinkStageTest"));
++    ASSERT_TRUE(output);
++
++    std::vector<bool> blackCommits;
++    auto              recordCommit = [&] {
++        const auto& state = output->state->state();
++        if (!state.enabled)
++            return;
++        const auto& buffer = state.buffer;
++        ASSERT_TRUE(buffer);
++        const auto [data, format, length] = buffer->beginDataPtr(GBM_BO_TRANSFER_READ);
++        EXPECT_EQ(format, DRM_FORMAT_XRGB8888);
++        EXPECT_TRUE(data && length);
++        if (data && length)
++            blackCommits.push_back(std::all_of(data, data + length, [](uint8_t pixel) { return pixel == 0; }));
++        buffer->endDataPtr();
++    };
++    auto                 observer = output->events.commit.listen(recordCommit);
++    Monitor::CThinkStage stage{output};
++    ASSERT_TRUE(stage.start());
++    EXPECT_FALSE(stage.presentTestPattern());
++    ASSERT_TRUE(stage.approveTestPattern());
++    ASSERT_TRUE(stage.presentTestPattern());
++    ASSERT_TRUE(stage.blank());
++    EXPECT_FALSE(stage.presentTestPattern());
++    EXPECT_EQ(blackCommits, (std::vector<bool>{true, false, true}));
++
++    ASSERT_TRUE(stage.approveTestPattern());
++    ASSERT_TRUE(stage.presentTestPattern());
++    ASSERT_TRUE(output->destroy());
++    EXPECT_FALSE(stage.presentTestPattern());
++    observer.reset();
++    output.reset();
++    ASSERT_TRUE((*headlessBackend)->createOutput("ThinkStageTest"));
++    ASSERT_TRUE(output);
++    observer = output->events.commit.listen(recordCommit);
++    Monitor::CThinkStage replacement{output};
++    ASSERT_TRUE(replacement.start());
++    EXPECT_FALSE(replacement.presentTestPattern());
++    EXPECT_EQ(blackCommits, (std::vector<bool>{true, false, true, false, true}));
 +}

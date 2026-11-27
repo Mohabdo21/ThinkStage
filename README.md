@@ -63,13 +63,21 @@ output unavailable to desktop rendering.
 can commit a buffer before normal render hooks run; the prototype instead uses
 the output transaction described in the [Linux DRM/KMS documentation](https://docs.kernel.org/gpu/drm-kms.html).
 
-Use a nested session for this prototype. A headless output checks compositor
-routing and buffer preparation; it cannot verify physical HDMI scanout,
-hotplug or resume behavior. The reserved output only receives a black frame.
+Use a nested session for this prototype. The reserved output receives black
+when running Hyprland normally. Lifecycle tests explicitly approve a synthetic
+pattern and check blacking out, failed blanking, and fresh approval after
+reconnect. Headless tests cannot verify physical HDMI scanout, hotplug or resume.
 
 Apply the patch from the separate Hyprland checkout and build using
 [Hyprland's build instructions](https://wiki.hypr.land/Getting-Started/Installation/).
 The patch includes the `ThinkStage.*` tests for Hyprland's debug test build.
+The real-buffer lifecycle test is opt-in. Run it inside a Wayland session
+with a GPU render node available:
+
+```sh
+./build/hyprland_gtests --gtest_also_run_disabled_tests \
+  --gtest_filter=ThinkStage.DISABLED_NestedHeadlessLifecycle
+```
 
 ## Verify
 
