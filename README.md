@@ -101,6 +101,10 @@ open a preview window. Close the source or press Ctrl+C to end the test.
 The prototype uses fixed 160x90 BGRx packets from
 [GStreamer AppSink](https://gstreamer.freedesktop.org/documentation/app/appsink.html).
 
+For an idle-source check, choose a static window and leave it untouched for
+two minutes. It should keep sharing until you close the window or press Ctrl+C.
+A timeout while the window is still open means this test did not pass.
+
 ## Verify
 
 ```sh
